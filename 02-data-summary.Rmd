@@ -1,0 +1,200 @@
+---
+title: "02 Data summary"
+output: html_document
+editor_options:
+  chunk_output_type: console
+---
+
+```{r setup, message = FALSE}
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+theme_set(theme_classic(base_size = 12))
+rm(list = ls())
+```
+
+读保存的数据
+```{r data}
+sales <- read_excel("data/cleaned.xlsx", sheet = "sales") |>
+  filter(year >= 1997, year <= 2025) |>
+  mutate(date = as.Date(date)) |>
+  arrange(date)
+```
+
+# 整体数据可视化
+
+画FAFH
+```{r overall, fig.width = 10, fig.height = 5}
+ggplot(sales, aes(date, fafh_std / 1000)) +
+  geom_line(linewidth = 0.5, colour = "#2a78d6") +
+  labs(x = NULL, y = "FAFH spending ($B per 30 days)", title = "Monthly FAFH spending, 1997 to 2025")
+```
+
+
+用STL吧FAFH分成 **trend + seasonal + remainder**.
+Robust STL, seasonal window = 13 years, trend window = 21 months.
+```{r stl, fig.width = 10, fig.height = 7}
+fit <- stl(ts(sales$fafh_std_log, start = c(1997, 1), frequency = 12),
+           s.window = 13, t.window = 21, robust = TRUE)
+
+as.data.frame(fit$time.series) |>
+  transmute(date = sales$date,
+            `Trend ($B)`    = exp(trend) / 1000,
+            `Seasonal (%)`  = (exp(seasonal)  - 1) * 100,
+            `Remainder (%)` = (exp(remainder) - 1) * 100) |>
+  pivot_longer(-date, names_to = "part") |>
+  mutate(part = factor(part, levels = c("Trend ($B)", "Seasonal (%)", "Remainder (%)"))) |>
+  ggplot(aes(date, value)) +
+  geom_line(linewidth = 0.4, colour = "#2a78d6") +
+  facet_wrap(~ part, ncol = 1, scales = "free_y") +
+  labs(x = NULL, y = NULL, title = "FAFH: STL decomposition")
+```
+
+Supplementary figure S5: STL decomposition of FAH and FAFH, side by side (same STL settings as above).
+Rows: the data, then trend, seasonal and remainder. Each row uses the same y scale for FAH and FAFH so they can be compared.
+The light red band is the COVID-19 period (January 2020 to May 2023).
+```{r figure-s5, fig.width = 6.5, fig.height = 6.2}
+stl_parts <- bind_rows(lapply(c(FAH = "fah_std_log", FAFH = "fafh_std_log"), \(v) {
+  f <- stl(ts(sales[[v]], start = c(1997, 1), frequency = 12), s.window = 13, t.window = 21, robust = TRUE)$time.series
+  tibble(date = sales$date,
+         `Data ($B)`     = exp(sales[[v]]) / 1000,
+         `Trend ($B)`    = exp(f[, "trend"]) / 1000,
+         `Seasonal (%)`  = (exp(f[, "seasonal"])  - 1) * 100,
+         `Remainder (%)` = (exp(f[, "remainder"]) - 1) * 100)
+}), .id = "series") |>
+  pivot_longer(-c(series, date), names_to = "part") |>
+  mutate(part = factor(part, levels = c("Data ($B)", "Trend ($B)", "Seasonal (%)", "Remainder (%)")),
+         series = factor(series, levels = c("FAH", "FAFH")))
+
+figure_s5 <- ggplot(stl_parts, aes(date, value, colour = series)) +
+  annotate("rect", xmin = as.Date("2020-01-01"), xmax = as.Date("2023-06-01"), ymin = -Inf, ymax = Inf, fill = "#f2c6bd", alpha = 0.45) +
+  geom_hline(aes(yintercept = y), data = tibble(part = factor(c("Seasonal (%)", "Remainder (%)"), levels(stl_parts$part)), y = 0),
+             colour = "grey60", linewidth = 0.25) +
+  geom_line(linewidth = 0.3) +
+  facet_grid(part ~ series, scales = "free_y", switch = "y") +
+  scale_colour_manual(values = c(FAH = "#E8590C", FAFH = "#1971C2"), guide = "none") +
+  scale_x_date(breaks = as.Date(paste0(seq(2000, 2025, 5), "-01-01")), date_labels = "%Y", expand = expansion(c(0.01, 0.01))) +
+  labs(x = NULL, y = NULL) +
+  theme_classic(base_size = 9) +
+  theme(axis.text = element_text(size = 8, colour = "black"), strip.text = element_text(size = 9, face = "bold"),
+        strip.background = element_blank(), strip.placement = "outside", panel.spacing.y = grid::unit(8, "pt"))
+
+figure_s5
+ggsave("output/supplementary/figure_s5_stl_decomposition.png", figure_s5, width = 6.5, height = 6.2, dpi = 600, bg = "white")
+```
+
+
+
+# Table 1
+
+画table1 
+```{r table1}
+library(flextable)
+
+outlet <- read_excel("data/cleaned.xlsx", sheet = "outlet") |>
+  filter(year >= 1997, year <= 2025) |>
+  mutate(date = as.Date(date))
+
+labels <- c(total = "Total food",
+            fah   = "Food at home (FAH)",
+            grocery = "Grocery stores", club = "Warehouse clubs and supercenters", other_fah = "Other FAH",
+            fafh  = "Food away from home (FAFH)",
+            fsr = "Full-service restaurants", lsr = "Limited-service restaurants", other_fafh = "Other FAFH")
+
+covid_years <- 2020:2023   # left out of peak, nadir and amplitude (annual averages are distorted); NULL = use all 29 years
+
+long <- sales |>
+  select(date, year, month_num, total_std, fah_std, fafh_std) |>
+  left_join(select(outlet, date, grocery_std, club_std, other_fah_std, fsr_std, lsr_std, other_fafh_std),
+            by = "date") |>
+  pivot_longer(ends_with("_std"), names_to = "series", values_to = "usd") |>
+  mutate(series = sub("_std", "", series), usd = usd / 1000)                 # $ billions
+
+# level, growth and range: all 29 years (348 months)
+level <- long |>
+  group_by(series) |>
+  summarise(mean = mean(usd), sd = sd(usd),
+            low_usd = min(usd), high_usd = max(usd),                          # lowest and highest single month
+            y1997 = mean(usd[year == 1997]), y2025 = mean(usd[year == 2025])) |>
+  mutate(growth = ((y2025 / y1997)^(1 / 28) - 1) * 100)                      # % per year, 1997 to 2025
+
+# within-year pattern: each month as % above or below its own year's average, averaged over years
+pattern <- long |>
+  filter(!year %in% covid_years) |>
+  group_by(series, year) |>
+  mutate(dev = (usd / mean(usd) - 1) * 100) |>
+  group_by(series, month_num) |>
+  summarise(dev = mean(dev), .groups = "drop_last") |>
+  summarise(peak  = sprintf("%s (%+.1f%%)", month.abb[month_num[which.max(dev)]], max(dev)),
+            nadir = sprintf("%s (%+.1f%%)", month.abb[month_num[which.min(dev)]], min(dev)),
+            amplitude = max(dev) - min(dev))                                 # peak minus nadir, pp
+
+table1 <- level |>
+  left_join(pattern, by = "series") |>
+  slice(match(names(labels), series)) |>
+  transmute(Series = labels[series],
+            `Mean (SD)` = sprintf("%.1f (%.1f)", mean, sd),
+            `Growth (% per year)` = growth,
+            Peak = peak, Nadir = nadir, `Amplitude (pp)` = amplitude,
+            Range = sprintf("%.1f\u2013%.1f", low_usd, high_usd))
+
+# table format used in the manuscript: 8 pt Arial; notes under the table, each one starts with the superscript letter used in the table
+as_head <- \(ft, marks, i = 1) { for (j in names(marks)) ft <- compose(ft, part = "header", i = i, j = j, value = as_paragraph(if (nchar(j) > 13) sub(" ", "\n", j) else j, as_sup(marks[[j]]))); ft }
+as_notes <- \(ft, notes) { for (k in names(notes)) ft <- add_footer_lines(ft, values = as_paragraph(as_sup(k), " ", notes[[k]])); ft }
+as_manuscript <- \(ft, pad = 1) font(ft, fontname = "Arial", part = "all") |> fontsize(size = 8, part = "all") |>
+  padding(padding.top = pad, padding.bottom = pad, part = "all") |> padding(padding.top = 1, padding.bottom = 1, part = "footer")
+
+notes1 <- c(
+  a = "Data: monthly U.S. food spending, January 1997 to December 2025 (29 years, 348 months).",
+  b = "Average monthly spending over all 29 years, and its standard deviation (SD). In billions of dollars, adjusted for inflation (2025 dollars). Includes taxes and tips. Every month is scaled to 30 days.",
+  c = "Average increase per year, from 1997 to 2025.",
+  d = "The month with the highest spending. The % is how far it is above that year's average month. Average over 25 years: 2020 to 2023 are left out because COVID-19 disrupted the usual pattern.",
+  e = "The month with the lowest spending. The % is how far it is below that year's average month. Same 25 years as the peak.",
+  f = "Peak % minus nadir %, in percentage points (pp). Same 25 years as the peak.",
+  g = "The lowest and highest spending in any single month over all 29 years, in billions of dollars (same units as the mean).")
+
+table1_ft <- flextable(table1) |>
+  colformat_double(digits = 1) |>
+  align(align = "center", part = "header") |>
+  align(j = -1, align = "center", part = "body") |>
+  bold(i = c(1, 2, 6), j = 1) |>                                             # totals in bold
+  padding(i = c(3:5, 7:9), j = 1, padding.left = 20) |>                      # outlets indented
+  as_head(c(Series = "a", `Mean (SD)` = "b", `Growth (% per year)` = "c", Peak = "d", Nadir = "e", `Amplitude (pp)` = "f", Range = "g")) |>
+  as_notes(notes1) |> as_manuscript(pad = 2) |>
+  padding(padding.left = 2, padding.right = 2, part = "all") |> padding(i = c(3:5, 7:9), j = 1, padding.left = 10) |>
+  width(width = c(1.95, 0.8, 0.75, 0.8, 0.8, 0.65, 0.75))             # 6.5 inches: fits a portrait letter page with 1 inch margins
+
+table1_ft
+dir.create("output/main", recursive = TRUE, showWarnings = FALSE)
+portrait <- officer::prop_section(page_size = officer::page_size(width = 8.5, height = 11),
+                                  page_margins = officer::page_mar(top = 1, bottom = 1, left = 1, right = 1, gutter = 0))
+save_as_docx(table1_ft, path = "output/main/table1_descriptive_summary.docx", pr_section = portrait)
+```
+
+# Autocorrelation
+
+看一下原始数据的autocorrelation
+```{r acf, fig.width = 10, fig.height = 4}
+acf_df <- sales |>
+  transmute(FAFH = fafh_std_log, FAH = fah_std_log) |>
+  pivot_longer(everything(), names_to = "series") |>
+  group_by(series) |>
+  reframe(lag = 1:36, acf = acf(value, lag.max = 36, plot = FALSE)$acf[-1], band = 1.96 / sqrt(n()))
+
+ggplot(acf_df, aes(lag, acf)) +
+  geom_rect(aes(xmin = 0.5, xmax = 36.5, ymin = -band, ymax = band), fill = "#e8e7e2",
+            data = distinct(acf_df, series, band), inherit.aes = FALSE) +
+  geom_hline(yintercept = 0) +
+  geom_segment(aes(xend = lag, yend = 0), colour = "#2a78d6", linewidth = 1) +
+  facet_wrap(~ series) +
+  scale_x_continuous(breaks = seq(0, 36, 12)) +
+  labs(x = "Lag (months)", y = "Autocorrelation", title = "Autocorrelation of monthly FAFH and FAH spending (log)")
+```
+
+
+
+
+
+
+

@@ -1,0 +1,120 @@
+---
+title: "07 Supplementary materials for submission"
+output: html_document
+editor_options:
+  chunk_output_type: console
+---
+
+Collects the supplementary items into two files for the journal:
+
+- `output/supplementary/Supplementary_Figures_S1-S5.pdf`: one figure per page, with its title above and its notes below.
+- `output/supplementary/Supplementary_Tables_S1-S2.xlsx`: one sheet per table, with its title, the table and its notes.
+
+Run `02-data-summary.Rmd` (Figure S5) and `00-supplementary.Rmd` (Figures S1 to S4, Tables S1 and S2) first.
+
+```{r setup, message = FALSE}
+library(grid)
+library(openxlsx)
+dir.create("output/supplementary", recursive = TRUE, showWarnings = FALSE)
+```
+
+# Figures
+
+The titles match the list in the manuscript's Supplementary Materials section. The notes are in simple language; edit them here.
+
+```{r figures}
+figs <- list(
+  list(file  = "output/supplementary/figure_s1_autocorrelation.png",
+       title = "Figure S1. Autocorrelation of all ten series.",
+       notes = c("Autocorrelation of log monthly spending at lags 1 to 36 months, January 1997 to December 2025.",
+                 "Bars outside the grey band are larger than expected for independent data.",
+                 "Top row: total food, FAH and its outlets. Bottom row: FAFH relative to FAH, FAFH and its outlets.")),
+  list(file  = "output/supplementary/figure_s2_residual_autocorrelation.png",
+       title = "Figure S2. Autocorrelation of the remaining errors.",
+       notes = c("Errors left after fitting the main model, at lags 1 to 12 months. Bars inside the grey band are within the range expected for independent errors.",
+                 "The p-value under each panel title is from the Ljung-Box test at 12 lags (above 0.05 = no autocorrelation detected).")),
+  list(file  = "output/supplementary/figure_s3_covid_check_sign_agreement.png",
+       title = "Figure S3. Check with COVID-19 months included.",
+       notes = c("The model was fitted again with the COVID-19 months included, treating COVID-19 as an event like the recessions.",
+                 "Only the terms that differ from zero in the main model (95% interval excludes 0) are compared.",
+                 "Each cell: the number of these terms with the same sign in both models, out of the number of these terms in that group. A dash means no term in the group differs from zero.",
+                 "Colour: share of terms with the same sign, from yellow (0%) to light green (100%). \"Month × time\" = change in each month effect per year within periods.")),
+  list(file  = "output/supplementary/figure_s4_monthly_pattern_by_series.png",
+       title = "Figure S4. Within-year pattern by calendar month.",
+       notes = c("Each cell: the model's average effect of that month, in % above (+) or below (-) the average month (the same numbers as Table 2).",
+                 "The month effects of the main model, averaged over the four normal periods (weighted by the number of months in each period).",
+                 "Blue = below the average month, orange = above. FAFH relative to FAH is the FAFH share.")),
+  list(file  = "output/supplementary/figure_s5_stl_decomposition.png",
+       title = "Figure S5. STL decomposition of monthly FAH and FAFH spending, January 1997 to December 2025.",
+       notes = c("Rows from top: the monthly data, the long-term trend, the seasonal pattern, and the remainder (what is left).",
+                 "Data and trend are in billions of 2025 dollars per 30 days. Seasonal and remainder are % above or below the trend.",
+                 "Settings: robust STL, seasonal window of 13 years, trend window of 21 months. Red band: COVID-19 (January 2020 to May 2023).")))
+
+# one landscape letter page per figure: title at the top, figure scaled to fit, notes below
+page_w <- 11; page_h <- 8.5; margin <- 0.6
+draw_page <- function(f) {
+  img <- png::readPNG(f$file); asp <- dim(img)[1] / dim(img)[2]          # height / width
+  notes <- unlist(lapply(f$notes, strwrap, width = 165))
+  notes_h <- length(notes) * 0.17 + 0.15                                  # inches taken by the notes
+  avail_w <- page_w - 2 * margin; avail_h <- page_h - 2 * margin - 0.45 - notes_h
+  w <- min(avail_w, avail_h / asp); h <- w * asp
+  grid.newpage()
+  grid.text(f$title, x = unit(margin, "in"), y = unit(page_h - margin, "in"), just = c("left", "top"),
+            gp = gpar(fontsize = 12, fontface = "bold"))
+  top <- page_h - margin - 0.4
+  grid.raster(img, x = unit(page_w / 2, "in"), y = unit(top, "in"), width = unit(w, "in"), height = unit(h, "in"), just = c("centre", "top"))
+  grid.text(notes, x = unit(margin, "in"), y = unit(top - h - 0.15 - 0.17 * (seq_along(notes) - 1), "in"), just = c("left", "top"),
+            gp = gpar(fontsize = 9))
+}
+
+# quartz: the cairo PDF device needs XQuartz, which is not installed on this Mac
+grDevices::quartz(type = "pdf", file = "output/supplementary/Supplementary_Figures_S1-S5.pdf", width = page_w, height = page_h)
+for (f in figs) draw_page(f)
+invisible(dev.off())
+```
+
+# Tables
+
+```{r tables}
+tabs <- readRDS("output/intermediate/supplementary_tables.rds")          # written by 00-supplementary.Rmd
+wb <- createWorkbook()
+bold  <- createStyle(textDecoration = "bold")
+head  <- createStyle(textDecoration = "bold", border = "TopBottom", halign = "center", wrapText = TRUE)
+left  <- createStyle(halign = "left")
+note  <- createStyle(fontSize = 9, wrapText = FALSE)
+chosen <- createStyle(textDecoration = "bold", fgFill = "#fbe3d6")
+
+# Table S1: the error models compared on FAFH (content as in the Word table)
+addWorksheet(wb, "Table S1")
+s1 <- tabs$s1
+writeData(wb, "Table S1", "Table S1. Choice of the error model.", startRow = 1)
+addStyle(wb, "Table S1", bold, rows = 1, cols = 1)
+writeData(wb, "Table S1", s1[, 1:4], startRow = 3, headerStyle = head)
+addStyle(wb, "Table S1", chosen, rows = 3 + which(s1$chosen), cols = 1:4, gridExpand = TRUE)
+writeData(wb, "Table S1", c("The error models compared on FAFH. The chosen model is in bold and shaded.",
+                            "All error models have a yearly autoregressive term (lag 12). \"+ lag 11\" = a moving-average term at lag 11.",
+                            "Ljung-Box p: test for autocorrelation left in the errors, 12 lags (above 0.05 = none detected)."),
+          startRow = 3 + nrow(s1) + 2)
+addStyle(wb, "Table S1", note, rows = 3 + nrow(s1) + 2:4, cols = 1)
+setColWidths(wb, "Table S1", cols = 1:4, widths = c(18, 11, 11, 20))
+
+# Table S2: model results for all ten series; section rows in bold, terms indented under them
+addWorksheet(wb, "Table S2")
+s2 <- tabs$s2
+out <- do.call(rbind, lapply(unique(s2$section), \(g) {
+  x <- s2[s2$section == g, -1]
+  rbind(setNames(as.data.frame(as.list(c(g, rep("", ncol(x) - 1)))), names(x)), as.data.frame(x)) }))
+writeData(wb, "Table S2", "Table S2. Model results for all ten series.", startRow = 1)
+addStyle(wb, "Table S2", bold, rows = 1, cols = 1)
+writeData(wb, "Table S2", out, startRow = 3, headerStyle = head)
+sec_rows <- 3 + which(out$Term %in% unique(s2$section))
+addStyle(wb, "Table S2", bold, rows = sec_rows, cols = 1)
+addStyle(wb, "Table S2", createStyle(indent = 1), rows = setdiff(3 + seq_len(nrow(out)), sec_rows), cols = 1)
+addStyle(wb, "Table S2", createStyle(halign = "center"), rows = 4:(3 + nrow(out)), cols = 2:ncol(out), gridExpand = TRUE)
+writeData(wb, "Table S2", tabs$s2_notes, startRow = 3 + nrow(out) + 2)
+addStyle(wb, "Table S2", note, rows = 3 + nrow(out) + 1 + seq_along(tabs$s2_notes), cols = 1)
+setColWidths(wb, "Table S2", cols = 1:ncol(out), widths = c(52, rep(14, ncol(out) - 1)))
+freezePane(wb, "Table S2", firstActiveRow = 4, firstActiveCol = 2)
+
+saveWorkbook(wb, "output/supplementary/Supplementary_Tables_S1-S2.xlsx", overwrite = TRUE)
+```

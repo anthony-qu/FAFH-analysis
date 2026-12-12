@@ -1,0 +1,276 @@
+---
+title: "03 Parametric model"
+output: html_document
+editor_options:
+  chunk_output_type: console
+---
+
+```{r setup, message = FALSE}
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(lubridate)
+library(ggplot2)
+library(parallel)
+theme_set(theme_classic(base_size = 12))
+rm(list = ls())
+```
+
+
+# Model
+
+**log(spending) = period + period slope + month + month change after each event + month × time + weekdays + Easter + error**
+
+- period: 7个period, 6个indicators
+- period slope: 每个period的slope
+- month: seasonal effect
+- month change after each event: 对比seaonal effect after each recession / covid.
+- month x time: seasonal effect随年份变化
+- weekdays: 这个月里多一个星期x的时候，spending的变化是什么
+- Easter: Easter 是在四月还是三月
+- error: ARMA error term
+
+Total: 80 parameters per series.
+
+# Data and variables
+
+**The periods are fixed in advance and are the same for all series:**
+- **2001 recession**: March 2001 to November 2001.
+- **Great Recession**: December 2007 to June 2009.
+- **COVID-19**: January 2020 (first confirmed U.S. case) to May 2023 (end of the federal public health emergency).
+
+把这些时间段加进数据里；加入每个月的星期x的个数；给每个outlet改名成全称
+```{r data}
+sales <- read_excel("data/cleaned.xlsx", sheet = "sales") |>
+  filter(year >= 1997, year <= 2025) |>
+  mutate(date = as.Date(date)) |>
+  arrange(date) |>
+  mutate(time    = (row_number() - 174.5) / 12,
+         easter  = as.numeric(month_num == if_else(year %in% c(1997, 2002, 2005, 2008, 2013, 2016, 2024), 3, 4)),   # Easter is in April except in these years (March)
+         month   = factor(month.abb[month_num], levels = month.abb),
+         period  = cut(date, right = FALSE,
+                       breaks = as.Date(c("1997-01-01", "2001-03-01", "2001-12-01", "2007-12-01",
+                                          "2009-07-01", "2020-01-01", "2023-06-01", "2026-01-01")),
+                       labels = c("Jan 1997 - Feb 2001", "Mar 2001 - Nov 2001", "Dec 2001 - Nov 2007", "Dec 2007 - Jun 2009",
+                                  "Jul 2009 - Dec 2019", "COVID", "Jun 2023 - Dec 2025")),
+         after2001  = as.numeric(date >= as.Date("2001-12-01")),      # turning points: 1 from the first month after each event
+         afterGR    = as.numeric(date >= as.Date("2009-07-01")),
+         afterCOVID = as.numeric(date >= as.Date("2023-06-01")))
+
+contrasts(sales$month) <- contr.sum(12)          # month effects = difference from the annual average
+normal <- levels(sales$period)[c(1, 3, 5, 7)]    # the four normal periods
+
+# weekdays: number of each weekday in the month (columns Sun..Sat), then Mon..Sat minus Sun
+wd <- t(sapply(sales$date, \(x) tabulate(wday(seq(x, by = "day", length.out = days_in_month(x))), 7)))
+X_wday <- wd[, 2:7] - wd[, 1]
+colnames(X_wday) <- c("Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+
+# all ten outcomes (log), one column per series
+labels <- c(total = "Total food", fah = "Food at home (FAH)",
+            grocery = "Grocery stores", club = "Warehouse clubs and supercenters", other_fah = "Other FAH",
+            fafh = "Food away from home (FAFH)",
+            fsr = "Full-service restaurants", lsr = "Limited-service restaurants", other_fafh = "Other FAFH",
+            ratio = "FAFH relative to FAH")           # tenth series: log(FAFH / FAH), the FAFH share on the log scale
+
+outlet <- read_excel("data/cleaned.xlsx", sheet = "outlet") |>
+  filter(year >= 1997, year <= 2025) |>
+  mutate(date = as.Date(date))
+
+Y <- sales |>
+  select(date, total = total_std_log, fah = fah_std_log, fafh = fafh_std_log) |>
+  left_join(select(outlet, date, grocery = grocery_std_log, club = club_std_log, other_fah = other_fah_std_log,
+                   fsr = fsr_std_log, lsr = lsr_std_log, other_fafh = other_fafh_std_log), by = "date") |>
+  mutate(ratio = fafh - fah) |>
+  select(all_of(names(labels)))
+```
+
+# Regressors
+
+定义X
+```{r regressors}
+mo <- month.abb[1:11]
+X_period <- model.matrix(~ period + period:time, sales)[, -1]
+X_month  <- model.matrix(~ month, sales)[, -1]
+colnames(X_month) <- mo
+X_mtime  <- X_month * sales$time
+colnames(X_mtime) <- paste0(mo, ":time")
+X_after  <- cbind(X_month * sales$after2001, X_month * sales$afterGR, X_month * sales$afterCOVID)
+colnames(X_after) <- paste0(rep(c("after2001", "afterGR", "afterCOVID"), each = 11), ":", mo)
+
+X <- cbind(X_period, X_month, X_after, X_mtime, X_wday, easter = sales$easter)
+dim(X)
+```
+
+# Model function
+
+用一个function来fit这个model, 这样就可以fit每一个series.
+```{r function}
+A  <- rbind(diag(11), -1)                                  # 12 month effects from the 11 coefficients
+ef <- tapply(sales$easter, sales$month, mean)              # share of years with Easter in each month
+covid_month <- sales$period == "COVID"
+at <- lapply(normal, \(q) c(start = min(sales$time[sales$period == q]), middle = mean(sales$time[sales$period == q]), end = max(sales$time[sales$period == q])))   # time at the start, middle and end of each normal period
+
+fit_series <- function(s, covid = c("missing", "event"), p = 3, lag11 = TRUE, tests = TRUE) {
+  covid <- match.arg(covid)
+  v <- Y[[s]]; Z <- X
+  if (covid == "missing") { v[covid_month] <- NA; Z <- X[, !grepl("^periodCOVID", colnames(X))] }
+
+  # error model: AR(p) + yearly AR(1) (+ MA at lag 11: MA terms at lags 1 to 10 are fixed at 0); drop = regressors to leave out
+  fit1 <- \(drop = NULL) { Zd <- Z[, !colnames(Z) %in% drop]
+    arima(ts(v, start = c(1997, 1), frequency = 12), order = c(p, 0, if (lag11) 11 else 0),
+          seasonal = list(order = c(1, 0, 0), period = 12), xreg = Zd,
+          fixed = if (lag11) c(rep(NA, p), rep(0, 10), rep(NA, 3 + ncol(Zd))), method = "ML", optim.control = list(maxit = 10000)) }
+  f <- fit1(); b <- coef(f); e <- as.numeric(residuals(f)); k <- p + 1 + lag11
+
+  # covariance of the regression coefficients, from the generalized least squares formula with the fitted error model
+  # (the numerical version in arima() is unstable with this many regressors)
+  ar <- b[paste0("ar", seq_len(p))]; phi <- numeric(12 + p); phi[seq_len(p)] <- ar; phi[12] <- b[["sar1"]]; phi[12 + seq_len(p)] <- -b[["sar1"]] * ar
+  theta <- if (lag11) c(rep(0, 10), b[["ma11"]]) else numeric(0)
+  S <- f$sigma2 * (1 + sum(ARMAtoMA(phi, theta, 5000)^2)) * toeplitz(ARMAacf(phi, theta, lag.max = nrow(Z) - 1))      # covariance of the errors
+  used <- !is.na(v); Zu <- cbind(intercept = 1, Z)[used, ]
+  V <- solve(crossprod(Zu, solve(S[used, used], Zu))); se <- sqrt(diag(V))
+
+  diagnostics <- tibble(series = s, covid = covid, months = sum(!is.na(v)), parameters = sum(f$mask) + 1, AIC = AIC(f), BIC = BIC(f),
+                        LB12 = Box.test(e, 12, "Ljung-Box", fitdf = k)$p.value,
+                        ma11 = if (lag11) b[["ma11"]] else NA, ma11_se = if (lag11) suppressWarnings(sqrt(f$var.coef["ma11", "ma11"])) else NA)
+
+  sl <- grep("^period.*:time$", names(b), value = TRUE)
+  growth <- tibble(period = sub("^period|:time$", "", sub(":time$", "", sl)), pct_year = 100 * b[sl], se = 100 * se[sl],
+                   ci_low = pct_year - 1.96 * se, ci_high = pct_year + 1.96 * se)
+
+  # month effects of normal period j (1 to 4) at time t: 12 x coefficients matrix L, so that the effects are L %*% b
+  L_month <- \(j, t) { L <- matrix(0, 12, length(se), dimnames = list(month.abb, names(se)))
+    L[, mo] <- A; L[, paste0(mo, ":time")] <- t * A; L[, "easter"] <- ef - mean(ef)
+    for (a in c("after2001", "afterGR", "afterCOVID")[seq_len(j - 1)]) L[, paste0(a, ":", mo)] <- A
+    L }
+  pattern <- lapply(1:4, \(j) { L <- L_month(j, at[[j]][["middle"]]); est <- drop(L %*% b[names(se)])
+    tibble(period = normal[j], month = factor(month.abb, levels = month.abb), pct = 100 * (exp(est) - 1), se = 100 * exp(est) * sqrt(diag(L %*% V %*% t(L)))) }) |> bind_rows()
+  range <- lapply(1:4, \(j) { r <- sapply(at[[j]], \(t) diff(range(100 * (exp(L_month(j, t) %*% b[names(se)]) - 1)))); x <- filter(pattern, period == normal[j])
+    tibble(period = normal[j], start = r[["start"]], middle = r[["middle"]], end = r[["end"]], highest = x$month[which.max(x$pct)], lowest = x$month[which.min(x$pct)]) }) |> bind_rows()
+
+  cal <- c(colnames(X_wday), "easter")
+  calendar <- tibble(term = cal, pct = 100 * b[cal], se = 100 * se[cal])
+
+  # likelihood ratio tests: the model is refitted without the terms, with the same error model
+  blocks <- list("Monthly pattern exists"             = c(colnames(X_month), colnames(X_after), colnames(X_mtime)),
+                 "Monthly pattern changed (any)"      = c(colnames(X_after), colnames(X_mtime)),
+                 "Changed after 2001 recession"       = grep("^after2001", colnames(X), value = TRUE),
+                 "Changed after Great Recession"      = grep("^afterGR", colnames(X), value = TRUE),
+                 "Changed after COVID-19"             = grep("^afterCOVID", colnames(X), value = TRUE),
+                 "Steady change within periods"       = colnames(X_mtime),
+                 "Weekdays"                           = colnames(X_wday),
+                 "Easter"                             = "easter")
+  tests <- if (tests) lapply(names(blocks), \(n) { lr <- 2 * (f$loglik - fit1(blocks[[n]])$loglik)
+    tibble(test = n, chi2 = lr, df = length(blocks[[n]]), p = pchisq(lr, df, lower.tail = FALSE)) }) |> bind_rows()
+
+  list(series = s, covid = covid, fit = f, coef = b[names(se)], vcov = V, diagnostics = diagnostics, acf = acf(e, 12, plot = FALSE, na.action = na.pass)$acf[-1],
+       growth = growth, pattern = pattern, range = range, calendar = calendar, tests = tests)
+}
+```
+
+# Results (FAFH)
+```{r fafh}
+# fit model on FAFH
+fafh <- fit_series("fafh")
+```
+
+检查FAFH结果
+```{r}
+#看看AIC， BIC, autocorrelation
+fafh$diagnostics 
+
+#每个时间段的slope
+fafh$growth |> mutate(across(where(is.numeric), \(x) round(x, 2)))
+
+#看monthly effect
+fafh$pattern |> mutate(pct = round(pct, 1)) |> select(-se) |> pivot_wider(names_from = period, values_from = pct)
+
+ggplot(fafh$pattern, aes(month, pct, colour = period, group = period)) +
+  geom_hline(yintercept = 0) +
+  geom_line(linewidth = 0.8) +
+  labs(x = NULL, y = "% vs annual average", colour = NULL, title = "FAFH: month effects by period")
+
+# month range
+fafh$range |> mutate(across(where(is.numeric), \(x) round(x, 1))) 
+
+```
+
+
+## Check the errors
+还有autocorrelation吗？
+```{r errors, fig.width = 8, fig.height = 4}
+band <- 1.96 / sqrt(fafh$diagnostics$months)
+
+tibble(lag = 1:12, acf = fafh$acf) |>
+  ggplot(aes(lag, acf)) +
+  annotate("rect", xmin = 0.5, xmax = 12.5, ymin = -band, ymax = band, fill = "#e8e7e2") +
+  geom_hline(yintercept = 0) +
+  geom_segment(aes(xend = lag, yend = 0), colour = "#2a78d6", linewidth = 1) +
+  scale_x_continuous(breaks = c(1, 3, 6, 9, 12)) +
+  labs(x = "Lag (months)", y = "Autocorrelation", title = "FAFH: remaining errors")
+```
+
+# All ten series
+fit 所有series
+```{r all-series}
+results <- mclapply(names(labels), fit_series, mc.cores = min(10, detectCores())) |> setNames(names(labels))
+
+# one table per kind of result, all series together
+collect <- \(res, what) lapply(res, \(r) mutate(r[[what]], series = r$series, .before = 1)) |> bind_rows()
+
+# diagnostics
+collect(results, "diagnostics") |> mutate(across(c(AIC, BIC), \(x) round(x, 1)), across(LB12:ma11_se, \(x) signif(x, 2))) |> print(width = Inf)
+
+# tests: p-values
+collect(results, "tests") |> mutate(p = signif(p, 2)) |> select(series, test, p) |> pivot_wider(names_from = test, values_from = p) |> print(width = Inf)
+
+# seasonal range (highest minus lowest month, pp) at the middle of each normal period
+collect(results, "range") |> mutate(middle = round(middle, 1)) |> select(series, period, middle) |> pivot_wider(names_from = period, values_from = middle) |> print(width = Inf)
+
+# growth in each period, % per year
+collect(results, "growth") |> mutate(pct_year = round(pct_year, 1)) |> select(series, period, pct_year) |> pivot_wider(names_from = period, values_from = pct_year) |> print(width = Inf)
+```
+
+
+# sensitivity analysis
+我们的main analysis没有include COVID months， 如果我们把covid months include，会改变多少$\beta$?
+
+```{r covid-check}
+results_covid <- mclapply(names(labels), fit_series, covid = "event", mc.cores = min(10, detectCores())) |> setNames(names(labels))
+
+both <- \(what) bind_rows(collect(results, what) |> mutate(covid = "missing"), collect(results_covid, what) |> mutate(covid = "event"))
+
+# diagnostics
+both("diagnostics") |> select(series, covid, months, parameters, LB12) |> mutate(LB12 = signif(LB12, 2)) |>
+  pivot_wider(names_from = covid, values_from = months:LB12) |> print(width = Inf)
+
+# tests: p-values, COVID-19 months missing vs included
+both("tests") |> filter(grepl("pattern|Changed|Steady", test)) |> mutate(p = signif(p, 2)) |> select(series, covid, test, p) |>
+  pivot_wider(names_from = covid, values_from = p) |> print(n = Inf)
+
+# seasonal range at the middle of each normal period
+both("range") |> mutate(middle = round(middle, 1)) |> select(series, covid, period, middle) |>
+  pivot_wider(names_from = c(period, covid), values_from = middle) |> print(width = Inf)
+
+# growth in each period, % per year
+both("growth") |> mutate(pct_year = round(pct_year, 1)) |> select(series, covid, period, pct_year) |>
+  pivot_wider(names_from = c(period, covid), values_from = pct_year) |> print(width = Inf)
+```
+
+# Save
+吧每个series fit的结果保存起来
+```{r save}
+dir.create("output/intermediate", recursive = TRUE, showWarnings = FALSE)
+saveRDS(list(results       = results,                              # 10 results from fit_series(), COVID-19 months missing (main model)
+             results_covid = results_covid,                        # the same with COVID-19 months included (check)
+             models        = lapply(results, \(r) r$fit),          # the 10 arima fits of the main model
+             labels        = labels,                               # series names for tables and plots
+             p             = 3,                                    # AR order; all models also have a yearly AR(1) and a lag-11 MA term
+             Y             = Y,                                    # outcomes: log spending, one column per series
+             X             = X,                                    # regressors, including the COVID-19 level and slope
+             data          = select(sales, date, year, month, time, period, easter, after2001, afterGR, afterCOVID),
+             fit_series    = fit_series,                           # the model function and the objects it uses (for 00-supplementary.Rmd)
+             inputs        = list(Y = Y, X = X, covid_month = covid_month, normal = normal, at = at, A = A, ef = ef, mo = mo,
+                                  X_wday = X_wday, X_month = X_month, X_after = X_after, X_mtime = X_mtime)),
+        "output/intermediate/model_results.rds")
+```

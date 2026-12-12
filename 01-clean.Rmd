@@ -1,0 +1,60 @@
+---
+title: "01 Clean the ERS monthly food sales data"
+output: html_document
+editor_options:
+  chunk_output_type: console
+---
+
+```{r setup, message = FALSE}
+library(readxl)
+library(dplyr)
+library(lubridate)
+library(writexl)
+```
+
+
+读原始数据（FAH+FAFH），选中constant dollars，给column 改名, 把spending换成Log scale
+```{r sales}
+sales <- read_excel("data/monthly_sales.xlsx", skip = 1) |>
+  select(Year, Month, contains("constant")) |>
+  setNames(c("year", "month", "fah", "fafh", "total")) |>
+  mutate(year = suppressWarnings(as.numeric(year))) |>
+  filter(!is.na(year)) |>
+  mutate(across(fah:total, as.numeric),
+         month_num = match(month, month.name),
+         date      = make_date(year, month_num, 1),
+         n_days    = days_in_month(date),
+         across(fah:total, ~ .x / n_days * 30, .names = "{.col}_std"),
+         across(ends_with("_std"), log, .names = "{.col}_log")) |>
+  arrange(date) |>
+  relocate(date, year, month, month_num, n_days)
+
+head(sales)
+```
+
+
+读outlet数据，给column改名，normalize by number of days, 把spending换成log scale.
+```{r outlet}
+outlet <- read_excel("data/monthly_sales_by_outlet.xlsx", skip = 1) |>
+  select(Year, Month, contains("constant")) |>
+  setNames(c("year", "month", "grocery", "club", "other_fah", "fah",
+             "fsr", "lsr", "other_fafh", "fafh", "total")) |>
+  mutate(year = suppressWarnings(as.numeric(year))) |>
+  filter(!is.na(year)) |>
+  mutate(across(grocery:total, as.numeric),
+         month_num = match(month, month.name),
+         date      = make_date(year, month_num, 1),
+         n_days    = days_in_month(date),
+         across(grocery:total, ~ .x / n_days * 30, .names = "{.col}_std"),
+         across(ends_with("_std"), log, .names = "{.col}_log")) |>
+  arrange(date) |>
+  relocate(date, year, month, month_num, n_days)
+
+head(outlet)
+```
+
+
+保存
+```{r save}
+write_xlsx(list(sales = sales, outlet = outlet), "data/cleaned.xlsx")
+```

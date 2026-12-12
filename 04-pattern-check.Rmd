@@ -1,0 +1,169 @@
+---
+title: "04 Pattern check"
+output: html_document
+editor_options:
+  chunk_output_type: console
+---
+
+Checks the numbers behind each claim in `core_claims.md`. Input: `output/intermediate/model_results.rds` (from `03-parametric-model.Rmd`). Nothing is saved.
+
+Main model: COVID-19 months missing. The month effects can change after the 2001 recession, the Great Recession and COVID-19.
+
+```{r setup, message = FALSE}
+library(dplyr)
+library(tidyr)
+rm(list = ls())
+options(width = 200)
+set.seed(1)
+
+m <- readRDS("output/intermediate/model_results.rds")
+invisible(list2env(m$inputs, environment()))                           # Y, X, A, ef, mo, ... used by fit_series()
+fit_series <- m$fit_series
+d <- m$data
+
+res <- m$results                                            # ten series; "ratio" = log(FAFH / FAH)
+```
+
+Month effects in a given year. `july` has one row per year: the time and which events are over. COVID-19 years (2020 to 2022) have no month effects.
+
+```{r helpers}
+july <- filter(d, month == "Jul")
+# 12 x coefficients matrix L for one year: the month effects (log scale) are L %*% coefficients
+L_year <- \(yr, nm) { r <- july[july$year == yr, ]; L <- matrix(0, 12, length(nm), dimnames = list(month.abb, nm))
+  L[, mo] <- A; L[, paste0(mo, ":time")] <- r$time * A; L[, "easter"] <- ef - mean(ef)
+  for (a in c("after2001", "afterGR", "afterCOVID")[c(r$after2001, r$afterGR, r$afterCOVID) == 1]) L[, paste0(a, ":", mo)] <- A
+  L }
+# seasonal index: % above or below the annual average
+idx <- \(r, yr) setNames(100 * (exp(drop(L_year(yr, names(r$coef)) %*% r$coef)) - 1), month.abb)
+star <- \(est, se) sprintf("%+.1f%s", est, ifelse(abs(est / se) > 1.96, "*", ""))       # * = 95% interval excludes 0
+ref <- c(`1997-2001` = 1999, `2001-2007` = 2004, `2009-2019` = 2014, `2023-2025` = 2024)   # one year in the middle of each normal period
+```
+
+# 1. Seasonal index in each normal period
+
+```{r index}
+for (p in names(ref)) { cat("\n==", p, "(%) ==\n"); print(round(t(sapply(res, idx, yr = ref[[p]])), 1)) }
+```
+
+# 2. Change in each month's effect
+
+Percentage points; * = 95% interval excludes 0.
+
+```{r change}
+# change at each turning point
+for (a in c("after2001", "afterGR", "afterCOVID")) { cat("\n== Change", a, "==\n")
+  x <- sapply(res, \(r) { k <- paste0(a, ":", mo); star(100 * drop(A %*% r$coef[k]), 100 * sqrt(diag(A %*% r$vcov[k, k] %*% t(A)))) })
+  rownames(x) <- month.abb; print(noquote(t(x))) }
+
+# steady change within periods, per 10 years
+cat("\n== Steady change within periods, per 10 years ==\n")
+x <- sapply(res, \(r) { k <- paste0(mo, ":time"); star(1000 * drop(A %*% r$coef[k]), 1000 * sqrt(diag(A %*% r$vcov[k, k] %*% t(A)))) })
+rownames(x) <- month.abb; print(noquote(t(x)))
+
+# total change, 1997 to 2025
+cat("\n== Total change, 1997 to 2025 ==\n")
+x <- sapply(res, \(r) { L <- L_year(2025, names(r$coef)) - L_year(1997, names(r$coef)); star(100 * drop(L %*% r$coef), 100 * sqrt(diag(L %*% r$vcov %*% t(L)))) })
+rownames(x) <- month.abb; print(noquote(t(x)))
+```
+
+# 3. Tests: the pattern exists, the pattern changed
+
+```{r tests}
+lapply(res[c("fah", "fafh", "ratio")], \(r) mutate(r$tests, series = r$series)) |> bind_rows() |>
+  mutate(value = sprintf("%.0f (%s)", chi2, ifelse(p < 0.001, "<0.001", sprintf("%.3f", p)))) |>
+  select(test, df, series, value) |> pivot_wider(names_from = series, values_from = value) |> as.data.frame()       # chi-square (p)
+
+lapply(res, \(r) r$diagnostics) |> bind_rows() |> select(series, months, parameters, LB12) |> mutate(LB12 = round(LB12, 3)) |> as.data.frame()
+```
+
+# 4. FAFH share of food spending
+
+```{r share}
+sh <- d |> mutate(share = 100 * exp(Y$fafh) / (exp(Y$fafh) + exp(Y$fah)))
+sh |> group_by(year) |> summarise(share = mean(share)) |> filter(year %in% c(1997, 2000, 2004, 2007, 2009, 2014, 2019, 2020, 2021, 2025)) |> as.data.frame() |> print(digits = 3)
+cat("first year with annual share above 50%:", min(with(aggregate(share ~ year, sh, mean), year[share > 50])), "\n")
+
+# share by month for a year with annual share s: annual share from the data, monthly pattern from the ratio model
+share_by_month <- \(s, yr) { r <- log(s / (1 - s)) + log(1 + idx(res$ratio, yr) / 100); 100 * exp(r) / (1 + exp(r)) }
+s97 <- mean(sh$share[sh$year == 1997]) / 100; s25 <- mean(sh$share[sh$year == 2025]) / 100
+round(rbind(`1997` = share_by_month(s97, 1997), `2025` = share_by_month(s25, 2025)), 1)
+round(c(range_1997 = diff(range(share_by_month(s97, 1997))), range_2025 = diff(range(share_by_month(s25, 2025)))), 1)
+```
+
+# 5. Growth in each period, and COVID-19
+
+```{r growth}
+# % per year (SE)
+lapply(res[c("fah", "fafh", "ratio")], \(r) mutate(r$growth, series = r$series, value = sprintf("%+.1f (%.1f)", pct_year, se))) |> bind_rows() |>
+  select(period, series, value) |> pivot_wider(names_from = series, values_from = value) |> as.data.frame()
+
+# COVID-19 months: % difference from the 2009-2019 line carried forward (COVID-19 months are not used in the fit)
+pre <- paste0("period", levels(d$period)[5]); Xcf <- X
+Xcf[covid_month, pre] <- 1; Xcf[covid_month, paste0(pre, ":time")] <- d$time[covid_month]
+round(sapply(c("fah", "fafh", "grocery", "club", "fsr", "lsr"), \(s) { b <- res[[s]]$coef
+  dev <- 100 * (exp(Y[[s]][covid_month] - b[["intercept"]] - drop(Xcf[covid_month, names(b)[-1]] %*% b[-1])) - 1)
+  setNames(dev, format(d$date[covid_month], "%Y-%m")) })[c("2020-01", "2020-03", "2020-04", "2020-05", "2020-12", "2021-06", "2022-01", "2022-12", "2023-05"), ], 1)
+```
+
+# 6. Within-year range compared with yearly growth
+
+```{r range-growth}
+# range (highest minus lowest month, pp) in each normal period, and average growth of the four normal periods (% per year)
+sapply(res[c("fah", "fafh")], \(r) c(setNames(r$range$middle, paste("range", names(ref))), avg_growth = mean(r$growth$pct_year[r$growth$period %in% normal]))) |> round(1)
+```
+
+# 7. Do FAH and FAFH move together within the year?
+
+```{r correlation}
+# correlation of the 12 monthly indices, FAH vs FAFH, in each normal period
+sapply(ref, \(yr) cor(idx(res$fah, yr), idx(res$fafh, yr))) |> round(2)
+# all series, 2009-2019
+round(cor(sapply(m$results, idx, yr = 2014)), 2)
+```
+
+# 8. Outlets: the FAH December peak
+
+Outlet share of FAH (%) × outlet December index (%) = contribution (pp).
+
+```{r december}
+out <- c("grocery", "club", "other_fah")
+dec <- lapply(c(`1997` = 1997, `2025` = 2025), \(yr) { w <- sapply(out, \(s) mean(exp(Y[[s]][d$year == yr]))); w <- 100 * w / sum(w)
+  i <- sapply(out, \(s) idx(res[[s]], yr)[["Dec"]]); rbind(share = w, dec_index = i, contribution = w * i / 100) })
+lapply(dec, round, 1)
+round(c(FAH_dec_1997 = idx(res$fah, 1997)[["Dec"]], FAH_dec_2025 = idx(res$fah, 2025)[["Dec"]],
+        sum_1997 = sum(dec$`1997`["contribution", ]), sum_2025 = sum(dec$`2025`["contribution", ]),
+        only_shares_changed  = sum(dec$`2025`["share", ] * dec$`1997`["dec_index", ]) / 100,
+        only_effects_changed = sum(dec$`1997`["share", ] * dec$`2025`["dec_index", ]) / 100), 1)
+```
+
+# 9. Weekday and Easter effects
+
+Percent per extra weekday in place of a Sunday; Easter month. * = 95% interval excludes 0.
+
+```{r calendar}
+noquote(t(sapply(res, \(r) setNames(sprintf("%+.2f%s", r$calendar$pct, ifelse(abs(r$calendar$pct / r$calendar$se) > 1.96, "*", "")), r$calendar$term))))
+```
+
+# 10. Growth in each period, all series
+
+```{r growth-all}
+lapply(m$results, \(r) mutate(r$growth, series = r$series)) |> bind_rows() |> mutate(pct_year = round(pct_year, 1)) |>
+  select(series, period, pct_year) |> pivot_wider(names_from = period, values_from = pct_year) |> as.data.frame()
+```
+
+# 11. Range and peak month, 1997 vs 2025
+
+Range = highest minus lowest month (pp). Intervals and probabilities from 5000 simulated draws of the coefficients.
+
+```{r range-peak}
+lapply(names(res), \(s) { r <- res[[s]]; B <- t(MASS::mvrnorm(5000, r$coef, r$vcov)); nm <- names(r$coef)
+  sim <- \(yr) 100 * (exp(L_year(yr, nm) %*% B) - 1)                                    # 12 months x 5000 draws
+  s97 <- sim(1997); s25 <- sim(2025); z <- apply(s25, 2, \(x) diff(range(x))) - apply(s97, 2, \(x) diff(range(x)))
+  top <- \(v) { p <- table(factor(month.abb[v], month.abb)) / 5000; sprintf("%s %.2f", names(which.max(p)), max(p)) }
+  data.frame(series = s, range97 = round(diff(range(idx(r, 1997))), 1), range25 = round(diff(range(idx(r, 2025))), 1),
+             change = sprintf("%+.1f (%+.1f, %+.1f)", mean(z), quantile(z, .025), quantile(z, .975)),
+             peak97 = top(apply(s97, 2, which.max)), peak25 = top(apply(s25, 2, which.max)), low25 = top(apply(s25, 2, which.min))) }) |> bind_rows()
+
+# range in each normal period, all series
+round(t(sapply(res, \(r) sapply(ref, \(yr) diff(range(idx(r, yr)))))), 1)
+```

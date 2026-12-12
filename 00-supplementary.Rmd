@@ -1,0 +1,320 @@
+---
+title: "00 Supplementary tables and figures"
+output: html_document
+editor_options:
+  chunk_output_type: console
+---
+
+```{r setup, message = FALSE}
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+rm(list = ls())
+
+# font sizes: the same levels as in Figures 1 and 2 (05-plotting.Rmd); all figures are 11 inches wide
+#   11 pt : axis titles, panel titles, row and column labels
+#   10 pt : axis numbers, values inside the plots
+fs_title <- 11; fs_text <- 10
+txt <- fs_text / .pt; txt_big <- fs_title / .pt                      # the same sizes for geom_text() and annotate()
+theme_set(theme_classic(base_size = fs_title) +
+            theme(axis.title = element_text(size = fs_title), axis.text = element_text(size = fs_text, colour = "black"),
+                  strip.text = element_text(size = fs_title, face = "bold")))
+```
+
+Input: `data/cleaned.xlsx` (from `01-clean.Rmd`). Analysis window: January 1997 to December 2025.
+
+```{r data}
+sales <- read_excel("data/cleaned.xlsx", sheet = "sales") |>
+  filter(year >= 1997, year <= 2025) |>
+  mutate(date = as.Date(date))
+
+outlet <- read_excel("data/cleaned.xlsx", sheet = "outlet") |>
+  filter(year >= 1997, year <= 2025) |>
+  mutate(date = as.Date(date))
+
+labels <- c(total = "Total food",
+            fah   = "Food at home (FAH)",
+            grocery = "Grocery stores", club = "Warehouse clubs and supercenters", other_fah = "Other FAH",
+            fafh  = "Food away from home (FAFH)",
+            fsr = "Full-service restaurants", lsr = "Limited-service restaurants", other_fafh = "Other FAFH",
+            ratio = "FAFH relative to FAH")           # tenth series: FAFH divided by FAH
+
+covid_years <- 2020:2023   # left out (annual averages are distorted)
+```
+
+# Figure S4. Within-year pattern by calendar month
+
+Each cell: the model's average effect of that month, in % above (+) or below (-) the average month.
+Same numbers as Table 2 (06-tables.Rmd): the month effects of the main model, averaged over the four normal periods
+(weighted by the number of months in each period). Blue = below the average month, orange = above.
+
+```{r figure-s4, fig.width = 11, fig.height = 4.4}
+# model results (written by 03-parametric-model.Rmd)
+m  <- readRDS("output/intermediate/model_results.rds")
+A  <- m$inputs$A; mo <- m$inputs$mo; ef <- m$inputs$ef
+d  <- m$data[m$data$period %in% m$inputs$normal, ]                   # months of the four normal periods
+w  <- sapply(c(after2001 = "after2001", afterGR = "afterGR", afterCOVID = "afterCOVID"), \(a) mean(d[[a]]))   # share of normal months after each event
+# average month effect over the normal periods, in % (the same calculation as Table 2)
+average_pct <- \(r) { L <- matrix(0, 12, length(r$coef), dimnames = list(month.abb, names(r$coef)))
+  L[, mo] <- A; L[, paste0(mo, ":time")] <- mean(d$time) * A; L[, "easter"] <- ef - mean(ef)
+  for (a in names(w)) L[, paste0(a, ":", mo)] <- w[[a]] * A
+  100 * (exp(drop(L %*% r$coef)) - 1) }
+
+heat <- bind_rows(lapply(names(labels), \(s) tibble(series = s, month_num = 1:12, dev = average_pct(m$results[[s]])))) |>
+  mutate(row = 11 - match(series, names(labels)))              # row 10 = top (Total food), row 1 = bottom
+
+# row labels: totals in bold, outlets indented
+rows <- tibble(series = names(labels), label = labels, row = 10:1,
+               total = series %in% c("total", "fah", "fafh", "ratio"))
+
+lim <- max(abs(heat$dev))                                       # same colour range on both sides of 0
+
+figure_s4 <- ggplot(heat, aes(month_num, row)) +
+  geom_tile(aes(fill = dev)) +
+  geom_text(aes(label = sprintf("%.1f", dev)), size = txt) +
+  geom_text(aes(x = ifelse(total, -4.3, -4.0), label = label, fontface = ifelse(total, "bold", "plain")),
+            data = rows, hjust = 0, size = txt_big) +
+  annotate("text", x = -4.3, y = 11, label = "Series", hjust = 0, size = txt_big) +
+  annotate("text", x = 1:12, y = 11, label = month.abb, size = txt_big) +
+  annotate("segment", x = -4.4, xend = 12.5, y = c(0.5, 10.5, 11.5), yend = c(0.5, 10.5, 11.5),
+           linewidth = c(0.8, 0.5, 0.8)) +                      # table rules: bottom, under header, top
+  scale_fill_gradient2(low = "#2a78d6", mid = "white", high = "#eb6834", midpoint = 0, limits = c(-lim, lim)) +
+  scale_x_continuous(limits = c(-4.4, 12.5), expand = c(0, 0)) +
+  scale_y_continuous(limits = c(0.4, 11.6), expand = c(0, 0)) +
+  theme_void() +
+  theme(legend.position = "none")
+
+figure_s4
+dir.create("output/supplementary", recursive = TRUE, showWarnings = FALSE)
+ggsave("output/supplementary/figure_s4_monthly_pattern_by_series.png", figure_s4, width = 11, height = 4.4, dpi = 300, bg = "white")
+```
+
+# Figure S1. Autocorrelation of all ten series
+
+Autocorrelation of log spending at lags 1 to 36 months. Bars outside the shaded band are larger than expected
+for independent data. Top row: total food, FAH and its outlets; bottom row: FAFH relative to FAH, FAFH and its outlets.
+
+```{r figure-s1, fig.width = 11, fig.height = 4.8}
+panel_order <- labels[c("total", "fah", "grocery", "club", "other_fah", "ratio", "fafh", "fsr", "lsr", "other_fafh")]   # row 1: total and FAH; row 2: ratio and FAFH
+
+acf_df <- sales |>
+  select(date, total_std_log, fah_std_log, fafh_std_log) |>
+  left_join(select(outlet, date, grocery_std_log, club_std_log, other_fah_std_log,
+                   fsr_std_log, lsr_std_log, other_fafh_std_log), by = "date") |>
+  mutate(ratio_std_log = fafh_std_log - fah_std_log) |>
+  pivot_longer(-date, names_to = "series") |>
+  mutate(series = factor(labels[sub("_std_log", "", series)], levels = panel_order)) |>
+  group_by(series) |>
+  reframe(lag = 1:36, acf = acf(value, lag.max = 36, plot = FALSE)$acf[-1], band = 1.96 / sqrt(n()))
+
+figure_s1 <- ggplot(acf_df, aes(lag, acf)) +
+  geom_rect(aes(xmin = 0.5, xmax = 36.5, ymin = -band, ymax = band), fill = "#e8e7e2",
+            data = distinct(acf_df, series, band), inherit.aes = FALSE) +
+  geom_hline(yintercept = 0) +
+  geom_segment(aes(xend = lag, yend = 0), colour = "#2a78d6", linewidth = 0.8) +
+  facet_wrap(~ series, ncol = 5, labeller = label_wrap_gen(18)) +
+  scale_x_continuous(breaks = seq(0, 36, 12)) +
+  labs(x = "Lag (months)", y = "Autocorrelation")
+
+figure_s1
+ ggsave("output/supplementary/figure_s1_autocorrelation.png", figure_s1, width = 11, height = 4.8, dpi = 300)
+```
+
+# Table S1. Choice of the error model
+
+Input: `output/intermediate/model_results.rds`, written by `03-parametric-model.Rmd` (run that script first). It holds the model function `fit_series()` and the objects it uses.
+
+The regression terms are held fixed. All error models have a yearly AR term (lag 12).
+
+Rule:
+
+1. With AR terms only, the largest remaining autocorrelation is at lag 11, so a moving-average term is added at lag 11.
+2. The AR order is the lowest for which all ten series pass the 12-lag Ljung-Box test.
+
+Chosen: **AR(3) + yearly AR(1) + moving-average term at lag 11**. Ljung-Box p-values above 0.05 mean no autocorrelation is detected in the remaining errors.
+
+```{r error-model}
+library(parallel)
+m <- readRDS("output/intermediate/model_results.rds")
+invisible(list2env(m$inputs, environment()))
+fit_series <- m$fit_series
+
+# FAFH: AR(0) to AR(4), without and with the lag-11 term
+error_grid <- expand.grid(p = 0:4, lag11 = c(FALSE, TRUE))
+error_fits <- mcmapply(\(p, lag11) fit_series("fafh", p = p, lag11 = lag11, tests = FALSE), error_grid$p, error_grid$lag11,
+                       SIMPLIFY = FALSE, mc.cores = min(10, detectCores()))
+
+error_table <- lapply(error_fits, \(r) mutate(r$diagnostics, largest_acf = max(abs(r$acf[1:12])), at_lag = which.max(abs(r$acf[1:12])))) |>
+  bind_rows() |>
+  mutate(p = error_grid$p, model = paste0("AR(", p, ")", ifelse(error_grid$lag11, " + lag 11", "")), chosen = p == 3 & error_grid$lag11) |>
+  select(model, p, AIC, BIC, LB12, largest_acf, at_lag, ma11, chosen)
+print(mutate(error_table, across(c(AIC, BIC), \(x) round(x, 1)), across(c(LB12, largest_acf, ma11), \(x) signif(x, 2))), width = Inf)
+```
+
+- `largest_acf`, `at_lag`: the largest autocorrelation of the remaining errors within lags 1 to 12, and its lag.
+- `ma11`: coefficient of the moving-average term at lag 11.
+
+AR order across the ten series, all with the yearly AR term and the lag-11 term:
+
+```{r error-model-all}
+order_grid <- expand.grid(s = names(labels), p = 1:4, stringsAsFactors = FALSE)
+order_table <- mcmapply(\(s, p) fit_series(s, p = p, tests = FALSE)$diagnostics, order_grid$s, order_grid$p, SIMPLIFY = FALSE, mc.cores = min(12, detectCores())) |>
+  bind_rows() |>
+  mutate(p = order_grid$p)
+
+order_table |> mutate(LB12 = signif(LB12, 2)) |> select(series, p, LB12) |> pivot_wider(names_from = p, values_from = LB12, names_prefix = "AR")
+order_table |> group_by(p) |> summarise(pass_12_lags = sum(LB12 > 0.05), AIC = sum(AIC), BIC = sum(BIC))
+```
+
+Table S1: the error models compared on FAFH. The chosen model is in bold and shaded.
+
+```{r table-s1}
+library(flextable)
+table_s1 <- error_table |>
+  transmute(`Error model` = model, AIC = sprintf("%.1f", AIC), BIC = sprintf("%.1f", BIC),
+            `Ljung-Box p, 12 lags` = ifelse(LB12 < 0.001, "<0.001", sprintf("%.3f", LB12))) |>
+  flextable() |>
+  bold(i = which(error_table$chosen)) |> bg(i = which(error_table$chosen), bg = "#fbe3d6") |>
+  align(j = 2:4, align = "center", part = "all") |>
+  autofit()
+
+table_s1
+save_as_docx(table_s1, path = "output/supplementary/table_s1_error_model_choice.docx")
+# the same table as data, for the supplementary xlsx (07-supplementary-package.Rmd)
+s1_data <- error_table |> transmute(`Error model` = model, AIC = round(AIC, 1), BIC = round(BIC, 1),
+                                    `Ljung-Box p, 12 lags` = ifelse(LB12 < 0.001, "<0.001", sprintf("%.3f", LB12)), chosen)
+```
+
+# Table S2. Model results for all ten series
+
+Main model (COVID-19 months missing), the same terms as in Table 2.
+
+- Growth: % per year (SE).
+- Seasonal range: highest minus lowest month effect at the middle of each normal period, in %.
+- Peak and lowest month: the month with the highest and the lowest effect at the middle of each normal period, and its effect in %.
+- Tests: p-values of the likelihood ratio tests.
+- Largest change after each event: the month whose effect changed most after the event, and the change in percentage points (pp);
+  the steady change is per 10 years. `*` = the change differs from zero (95% interval excludes 0).
+- Weekdays: % change for one more of that weekday in place of a Sunday (SE). Easter: % change in the month with Easter.
+
+```{r table-s2}
+res     <- m$results
+short   <- c(total = "Total food", fah = "FAH", grocery = "Grocery", club = "Clubs", other_fah = "Other FAH",
+             fafh = "FAFH", fsr = "Full-service", lsr = "Limited-service", other_fafh = "Other FAFH", ratio = "FAFH / FAH")
+periods <- c("1997–2001", "2001 recession", "2001–2007", "Great Recession", "2009–2019", "2023–2025")
+est_se  <- \(est, se, fmt = "%.1f") sprintf(paste0(fmt, " (", fmt, ")"), est, se)
+pval    <- \(p) ifelse(p < 0.001, "<0.001", sprintf("%.3f", p))
+# peak and lowest month at the middle of each normal period, e.g. "Dec +38.9"
+peak_low <- \(r) unlist(lapply(split(r$pattern, factor(r$pattern$period, normal)), \(x)
+  c(sprintf("%s %+.1f", x$month[which.max(x$pct)], max(x$pct)), sprintf("%s %+.1f", x$month[which.min(x$pct)], min(x$pct)))), use.names = FALSE)
+# the month with the largest change after each event (pp; steady change: pp per 10 years), * = 95% interval excludes 0
+change <- list("After 2001 recession" = paste0("after2001:", mo), "After Great Recession" = paste0("afterGR:", mo),
+               "After COVID-19" = paste0("afterCOVID:", mo), "Steady change, per 10 years" = paste0(mo, ":time"))
+largest_change <- \(r, k) { scale <- if (grepl("time", k[1])) 1000 else 100
+  est <- scale * drop(A %*% r$coef[k]); se <- scale * sqrt(diag(A %*% r$vcov[k, k] %*% t(A))); i <- which.max(abs(est))
+  sprintf("%s %+.1f%s", month.abb[i], est[i], ifelse(abs(est[i] / se[i]) > 1.96, "*", "")) }
+notes_s2 <- c("Main model, with the COVID-19 months left out. Columns: the ten series; FAFH / FAH is FAFH spending relative to FAH spending (the FAFH share).",
+              "Growth: % per year, with its standard error (SE).",
+              "Seasonal range: highest minus lowest month effect at the middle of each normal period, in percentage points.",
+              "Peak and lowest month: the month with the highest and the lowest effect at the middle of each normal period, and how far it is above (+) or below (-) the average month, in %.",
+              "Tests: p-values of the likelihood ratio tests.",
+              "Largest change of a month: the month whose effect changed most after each event, and the change in percentage points (pp). Steady change: the change per 10 years within periods. * = the change differs from zero (95% interval excludes 0).",
+              "Weekday: % change for one more of that weekday in place of a Sunday (SE). Easter month: % change in the month with Easter (SE).",
+              "Ljung-Box test: p-value for autocorrelation left in the errors, 12 lags (above 0.05 = none detected).")
+landscape <- officer::prop_section(page_size = officer::page_size(orient = "landscape"),                 # landscape page with 0.5 inch margins, so 10 pt text fits
+                                   page_margins = officer::page_mar(top = 0.5, bottom = 0.5, left = 0.5, right = 0.5))
+
+rows <- lapply(res, \(r) bind_rows(
+  tibble(section = "Growth per year, % (SE)", term = periods, value = est_se(r$growth$pct_year, r$growth$se)),
+  tibble(section = "Seasonal range (%)", term = periods[c(1, 3, 5, 6)], value = sprintf("%.1f", r$range$middle)),
+  tibble(section = "Peak and lowest month, % above or below the average month", term = paste0(rep(periods[c(1, 3, 5, 6)], each = 2), c(": peak", ": lowest")),
+         value = peak_low(r)),
+  tibble(section = "Tests of the monthly pattern, p", term = r$tests$test[1:6], value = pval(r$tests$p[1:6])),
+  tibble(section = "Largest change of a month, pp", term = names(change), value = sapply(change, \(k) largest_change(r, k))),
+  tibble(section = "Weekday and Easter effects, % (SE)", term = c("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Easter month"),
+         value = est_se(r$calendar$pct, r$calendar$se, "%.2f")),
+  tibble(section = "Ljung-Box test (12 lags)", term = "p", value = sprintf("%.2f", r$diagnostics$LB12)))) |>
+  bind_rows(.id = "series") |>
+  pivot_wider(names_from = series, values_from = value) |>
+  rename(Term = term) |> rename_with(\(x) short[x], any_of(names(short)))
+
+table_s2 <- as_flextable(as_grouped_data(rows, groups = "section"), hide_grouplabel = TRUE) |>
+  bold(i = ~ !is.na(section)) |>
+  padding(i = ~ is.na(section), j = 1, padding.left = 15) |>
+  align(j = 2:11, align = "center", part = "all") |>
+  fontsize(size = 10, part = "all") |>
+  padding(padding.top = 2, padding.bottom = 2, part = "all") |>
+  autofit() |> fit_to_width(10) |>
+  add_footer_lines(notes_s2) |> fontsize(size = 8, part = "footer")
+
+table_s2
+save_as_docx(table_s2, path = "output/supplementary/table_s2_model_results_ten_series.docx", pr_section = landscape)
+saveRDS(list(s1 = s1_data, s2 = rows, s2_notes = notes_s2), "output/intermediate/supplementary_tables.rds")   # for 07-supplementary-package.Rmd
+```
+
+# Figure S2. Autocorrelation of the remaining errors
+
+Main model, lags 1 to 12. Bars inside the shaded band are within the range expected for independent errors.
+The p-value under each panel title is from the Ljung-Box test at 12 lags (above 0.05 = no autocorrelation detected).
+
+```{r figure-s2, fig.width = 11, fig.height = 4.8}
+resid_acf <- lapply(res, \(r) tibble(lag = 1:12, acf = r$acf[1:12], band = 1.96 / sqrt(r$diagnostics$months),
+                                     panel = sprintf("%s\np = %.2f", short[[r$series]], r$diagnostics$LB12))) |>
+  bind_rows(.id = "series") |>
+  mutate(panel = factor(panel, unique(panel[order(match(series, c("total", "fah", "grocery", "club", "other_fah", "ratio", "fafh", "fsr", "lsr", "other_fafh")))])))
+
+figure_s2 <- ggplot(resid_acf, aes(lag, acf)) +
+  geom_rect(aes(xmin = 0.5, xmax = 12.5, ymin = -band, ymax = band), fill = "#e8e7e2",
+            data = distinct(resid_acf, panel, band), inherit.aes = FALSE) +
+  geom_hline(yintercept = 0) +
+  geom_segment(aes(xend = lag, yend = 0), colour = "#2a78d6", linewidth = 0.8) +
+  facet_wrap(~ panel, ncol = 5) +
+  scale_x_continuous(breaks = c(1, 3, 6, 9, 12)) +
+  labs(x = "Lag (months)", y = "Autocorrelation")
+
+figure_s2
+ggsave("output/supplementary/figure_s2_residual_autocorrelation.png", figure_s2, width = 11, height = 4.8, dpi = 300)
+```
+
+# Figure S3. Check with COVID-19 months included: do the estimates keep their sign?
+
+The model is refitted with the COVID-19 months included and COVID-19 treated as an event like the recessions (its own level and slope).
+Only the terms that differ from zero in the main model (95% interval excludes 0) are compared, because the sign of a term that is not different from zero is not determined.
+Each cell: the number of these terms with the same sign in both models, out of the number of these terms in that group. A dash means no term in the group differs from zero in the main model.
+Colour: share of terms with the same sign, from yellow (0%) to light green (100%). "Month × time" = change in each month effect per year within periods.
+
+```{r figure-s3, fig.width = 11, fig.height = 3.6}
+# the key terms of one fitted model, by group: estimates and standard errors
+key_terms <- \(r) { lin <- \(k) list(est = drop(A %*% r$coef[k]), se = sqrt(diag(A %*% r$vcov[k, k] %*% t(A))))
+  c(list("Growth in each period" = with(r$growth[r$growth$period != "COVID", ], list(est = pct_year, se = se))),
+    setNames(lapply(split(r$pattern, factor(r$pattern$period, normal)), \(x) list(est = x$pct, se = x$se)), paste("Month effects,", periods[c(1, 3, 5, 6)])),
+    list("Month \u00d7 time" = lin(paste0(mo, ":time")),
+         "Weekday effects" = with(r$calendar[1:6, ], list(est = pct, se = se)), "Easter effect" = with(r$calendar[7, ], list(est = pct, se = se)))) }
+
+# only the terms that differ from zero in the main model (95% interval excludes 0) are compared
+agree <- lapply(names(res), \(s) { a <- key_terms(res[[s]]); b <- key_terms(m$results_covid[[s]])
+  tibble(series = s, terms = names(a), n = sapply(a, \(x) sum(abs(x$est / x$se) > 1.96)),
+         same = mapply(\(x, y) { sig <- abs(x$est / x$se) > 1.96; sum(sign(x$est[sig]) == sign(y$est[sig])) }, a, b)) }) |>
+  bind_rows() |>
+  mutate(x = match(series, names(short)), row = max(match(terms, unique(terms))) + 1 - match(terms, unique(terms)),
+         share = if_else(n > 0, same / n, NA), label = if_else(n > 0, sprintf("%d of %d", same, n), "–"))
+top <- max(agree$row) + 1                                      # header row position
+
+figure_s3 <- ggplot(agree, aes(x, row)) +
+  geom_tile(aes(fill = share), colour = "white") +
+  geom_text(aes(label = label), size = txt) +
+  geom_text(aes(x = -3.1, label = terms), data = distinct(agree, terms, row), hjust = 0, size = txt_big) +
+  annotate("text", x = -3.1, y = top, label = "Terms", hjust = 0, size = txt_big) +
+  annotate("text", x = 1:10, y = top, label = sub("-", "-\n", ifelse(short == "FAFH / FAH", "FAFH /\nFAH", sub(" ", "\n", short))), size = txt_big, lineheight = 0.9) +
+  annotate("segment", x = -3.2, xend = 10.5, y = c(0.5, top - 0.5, top + 0.6), yend = c(0.5, top - 0.5, top + 0.6),
+           linewidth = c(0.8, 0.5, 0.8)) +                     # table rules: bottom, under header, top
+  scale_fill_gradient(low = "#fde98a", high = "#b4e0a8", limits = c(0, 1), na.value = "grey95") +     # yellow = no term keeps its sign, light green = all terms keep their sign
+  scale_x_continuous(limits = c(-3.2, 10.5), expand = c(0, 0)) +
+  scale_y_continuous(limits = c(0.4, top + 0.7), expand = c(0, 0)) +
+  theme_void() +
+  theme(legend.position = "none")
+
+figure_s3
+ggsave("output/supplementary/figure_s3_covid_check_sign_agreement.png", figure_s3, width = 11, height = 3.6, dpi = 300, bg = "white")
+```

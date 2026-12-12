@@ -1,0 +1,10 @@
+.Rproj.user
+.Rhistory
+.RData
+.Ruserdata
+
+# only code goes to GitHub: data, outputs and Word files stay local
+data/
+output/
+*.docx
+.DS_Store

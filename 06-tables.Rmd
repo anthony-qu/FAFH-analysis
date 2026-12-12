@@ -1,0 +1,223 @@
+---
+title: "06 Tables"
+output: html_document
+editor_options:
+  chunk_output_type: console
+---
+
+Model tables for the paper. Input: `output/intermediate/model_results.rds` (from `03-parametric-model.Rmd`). Tables are saved in `output/main/`.
+
+Main model: COVID-19 months missing. The month effects can change after the 2001 recession, the Great Recession and COVID-19.
+
+```{r setup, message = FALSE}
+library(dplyr)
+library(tidyr)
+library(flextable)
+rm(list = ls())
+
+m   <- readRDS("output/intermediate/model_results.rds")
+res <- m$results                                                     # ten series; "ratio" = log(FAFH / FAH)
+dir.create("output/main", recursive = TRUE, showWarnings = FALSE)
+
+ci   <- \(est, se, fmt = "%.1f") sprintf(paste0(fmt, " (", fmt, ", ", fmt, ")"), est, est - 1.96 * se, est + 1.96 * se)   # estimate (95% CI)
+pval <- \(p) ifelse(p < 0.001, "<0.001", sprintf("%.3f", p))
+periods <- c("1997–2001", "2001 recession", "2001–2007", "Great Recession", "2009–2019", "2023–2025")
+normal  <- periods[c(1, 3, 5, 6)]
+
+# table format used in the manuscript: 8 pt Arial; notes under the table, each one starts with the superscript letter used in the table
+as_head <- \(ft, marks, i = 1) { for (j in names(marks)) ft <- compose(ft, part = "header", i = i, j = j, value = as_paragraph(if (nchar(j) > 13) sub(" ", "\n", j) else j, as_sup(marks[[j]]))); ft }
+as_notes <- \(ft, notes) { for (k in names(notes)) ft <- add_footer_lines(ft, values = as_paragraph(as_sup(k), " ", notes[[k]])); ft }
+as_manuscript <- \(ft, pad = 1) font(ft, fontname = "Arial", part = "all") |> fontsize(size = 8, part = "all") |>
+  padding(padding.top = pad, padding.bottom = pad, part = "all") |> padding(padding.top = 1, padding.bottom = 1, part = "footer")
+```
+
+# Table 2. Average seasonal effects by month: nine series
+
+- Month effects from the model: % above or below the average month, averaged over the four normal periods (1997–2001, 2001–2007, 2009–2019, 2023–2025) and weighted by the number of months in each period. The recession periods and the COVID-19 months are not in the average.
+- Peak, nadir: the months with the highest and lowest effect. Amplitude: peak minus nadir, in percentage points. Above average: the months with an effect above 0.0 after rounding.
+- The growth in each period is in Table S2. The 95% CIs of the month effects of all series can be printed with `average()`.
+
+```{r table2}
+A <- m$inputs$A; mo <- m$inputs$mo
+change <- list("Changed after 2001 recession"  = paste0("after2001:", mo), "Changed after Great Recession" = paste0("afterGR:", mo),
+               "Changed after COVID-19"        = paste0("afterCOVID:", mo), "Seasonality change by year" = paste0(mo, ":time"))
+largest <- \(r, k, scale) { e <- scale * drop(A %*% r$coef[k]); i <- which.max(abs(e)); sprintf("%s %+.1f", month.abb[i], e[i]) }   # the month with the largest change and its estimate
+
+# average month effects over the four normal periods, weighted by the number of months in each period
+d <- m$data[m$data$period %in% m$inputs$normal, ]; ef <- m$inputs$ef
+w <- sapply(c(after2001 = "after2001", afterGR = "afterGR", afterCOVID = "afterCOVID"), \(a) mean(d[[a]]))   # share of normal months after each event
+average_est <- \(r) { L <- matrix(0, 12, length(r$coef), dimnames = list(month.abb, names(r$coef)))
+  L[, mo] <- A; L[, paste0(mo, ":time")] <- mean(d$time) * A; L[, "easter"] <- ef - mean(ef)
+  for (a in names(w)) L[, paste0(a, ":", mo)] <- w[[a]] * A
+  est <- drop(L %*% r$coef); tibble(month = month.abb, pct = 100 * (exp(est) - 1), se = 100 * exp(est) * sqrt(diag(L %*% r$vcov %*% t(L)))) }
+average <- \(r) with(average_est(r), ci(pct, se))                        # text: estimate (95% CI)
+
+# the rows of one series: growth, average seasonality, change of seasonality (used in Table 3)
+terms <- \(r) bind_rows(
+  tibble(section = "Yearly growth (%)", term = periods, value = ci(r$growth$pct_year, r$growth$se)),
+  tibble(section = "Average seasonality effect (%)", term = month.name, value = average(r)),
+  tibble(section = "Change of seasonality (pp)", term = names(change),
+         value = sapply(change, \(k) largest(r, k, if (grepl("time", k[1])) 1000 else 100)),            # month x time: per 10 years
+         p = pval(r$tests$p[3:6])) |> mutate(value = paste0(value, "; p ", ifelse(grepl("<", p), "< 0.001", paste("=", p))), p = NULL))
+
+# the nine series, in the order of Table 1
+series9 <- c(total = "Total food", fah = "Food at home (FAH)",
+             grocery = "Grocery stores", club = "Warehouse clubs and supercenters", other_fah = "Other FAH",
+             fafh = "Food away from home (FAFH)",
+             fsr = "Full-service restaurants", lsr = "Limited-service restaurants", other_fafh = "Other FAFH")
+effects <- t(sapply(res[names(series9)], \(r) average_est(r)$pct)); colnames(effects) <- month.abb     # 9 series x 12 months
+
+# months above average as text, e.g. "May\u2013Jun, Nov\u2013Dec (4)"
+above <- \(x) { i <- which(round(x, 1) > 0); runs <- split(i, cumsum(c(1, diff(i) != 1)))
+  txt <- sapply(runs, \(k) if (length(k) == 1) month.abb[k] else paste0(month.abb[k[1]], "\u2013", month.abb[k[length(k)]]))
+  sprintf("%s (%d)", paste(txt, collapse = ", "), length(i)) }
+
+table2_data <- bind_cols(Series = series9, as_tibble(effects)) |>
+  mutate(Peak = month.abb[apply(effects, 1, which.max)], Nadir = month.abb[apply(effects, 1, which.min)],
+         `Amplitude (pp)` = apply(effects, 1, \(x) max(x) - min(x)), `Above average` = apply(effects, 1, above))
+
+notes2 <- c(
+  a = "Averages over the four normal periods: 1997\u20132001, 2001\u20132007, 2009\u20132019 and 2023\u20132025. Longer periods count more. The two recessions and the COVID-19 months are not included.",
+  b = "How far spending in that month is above (+) or below (-) the average month, in %. From our regression model, which removes the effects of growth, weekdays and Easter timing.",
+  c = "The month with the highest number.", d = "The month with the lowest number.",
+  e = "Peak minus nadir, in percentage points (pp).",
+  f = "The months with a number above 0. The count is in parentheses.")
+
+signed <- \(x) ifelse(round(x, 1) == 0, "0.0", sprintf("%+.1f", x))      # + above, - below the average month
+table2 <- flextable(table2_data) |>
+  colformat_double(digits = 1) |> set_formatter(values = setNames(rep(list(signed), 12), month.abb)) |>
+  add_header_row(values = c("", "Month", "Summary"), colwidths = c(1, 12, 4)) |>
+  align(align = "center", part = "all") |> align(j = 1, align = "left", part = "all") |>
+  bold(i = c(1, 2, 6), j = 1) |>                                      # totals in bold
+  compose(part = "header", i = 1, j = 2, value = as_paragraph("Month", as_sup("b"))) |>
+  as_head(c(Series = "a", Peak = "c", Nadir = "d", `Amplitude (pp)` = "e", `Above average` = "f"), i = 2) |>
+  as_notes(notes2) |> as_manuscript(pad = 2) |>
+  padding(padding.left = 1, padding.right = 1, part = "all") |> padding(i = c(3:5, 7:9), j = 1, padding.left = 8) |>      # outlets indented
+  padding(j = month.abb, padding.left = 0, padding.right = 0, part = "body")
+table2 <- width(table2, width = c(0.92, rep(0.30, 12), 0.33, 0.35, 0.58, 0.72))         # 6.5 inches: fits a portrait letter page with 1 inch margins
+
+table2
+portrait <- officer::prop_section(page_size = officer::page_size(width = 8.5, height = 11),
+                                  page_margins = officer::page_mar(top = 1, bottom = 1, left = 1, right = 1, gutter = 0))
+save_as_docx(table2, path = "output/main/table2_average_seasonal_effects.docx", pr_section = portrait)
+```
+
+# Earlier Table 3: main terms of the model by outlet (replaced by the new Table 3 below)
+
+The six outlets: three FAH outlets and three FAFH outlets. Terms: growth, average seasonality, change of seasonality. The table is too wide for a portrait page, so it is turned 90 degrees on a portrait page: it is read with the page turned clockwise. The definitions are in the caption.
+
+```{r table3-earlier}
+outlets <- c(grocery = "Grocery stores", club = "Warehouse clubs and supercenters", other_fah = "Other FAH",
+             fsr = "Full-service restaurants", lsr = "Limited-service restaurants", other_fafh = "Other FAFH")
+
+rows <- lapply(res[names(outlets)], terms) |>
+  bind_rows(.id = "series") |>
+  pivot_wider(names_from = series, values_from = value)
+
+# the table as the reader sees it: two header rows, then each section heading followed by its terms
+body <- bind_rows(lapply(split(rows, factor(rows$section, unique(rows$section))),
+                         \(s) bind_rows(tibble(term = s$section[1]), select(s, -section))))
+read <- rbind(c("", rep(c("Food at home (FAH)", "Food away from home (FAFH)"), each = 3)),
+              c("Term", outlets), as.matrix(body))
+read[is.na(read)] <- ""
+
+# on the page: the reader's rows are page columns (left to right), the reader's columns are page rows (last on top)
+page    <- as.data.frame(t(read)[7:1, ])
+section <- which(read[, 1] %in% unique(rows$section))                  # page columns of the section headings
+two     <- which(nchar(read[, 1]) > 18)                                 # long terms take two lines
+line    <- officer::fp_border(width = 1)
+
+table3 <- flextable(page) |>
+  delete_part("header") |> border_remove() |>
+  merge_at(i = 1:3, j = 1) |> merge_at(i = 4:6, j = 1) |>
+  rotate(rotation = "btlr", align = "center") |> rotate(i = 7, rotation = "btlr", align = "bottom") |>   # terms start at the reader's left
+  align(align = "center") |>
+  bold(i = 7, j = section) |>
+  fontsize(size = 10) |>
+  padding(padding.top = 1, padding.bottom = 1, padding.left = 2, padding.right = 2) |>
+  padding(i = 7, j = setdiff(3:nrow(read), section), padding.left = 12) |>   # terms indented under their heading
+  vline_left(border = line) |> vline(j = 2, border = line) |> vline_right(border = line) |>
+  width(j = seq_len(nrow(read)), width = replace(rep(0.2, nrow(read)), c(1, 2, two), c(0.25, 0.55, rep(0.36, length(two))))) |>
+  height(i = 1:7, height = c(rep(1.3, 6), 1.5)) |> hrule(rule = "exact")   # 9.3 inches: fits a portrait letter page with 0.75 inch margins
+
+table3
+portrait <- officer::prop_section(page_size = officer::page_size(width = 8.5, height = 11),
+                                  page_margins = officer::page_mar(top = 0.75, bottom = 0.75, left = 0.75, right = 0.75, gutter = 0))
+save_as_docx(table3, path = "output/main/table3_model_main_terms_by_outlet.docx", pr_section = portrait)
+```
+
+# Table 3. Change of seasonality: FAH, FAFH and the six outlets
+
+- After each event: the change of each month's effect after the event, in percentage points (pp).
+- Change with year: the month × time terms, in pp per 10 years. This is the steady change that is left after the changes at the three events.
+- `*` and bold: the change of that month differs from zero (95% interval excludes 0). p: likelihood ratio test that the changes of all 12 months are zero.
+
+```{r table3}
+series8  <- series9[names(series9) != "total"]                        # FAH, FAFH and the six outlets
+series8[c("fah", "fafh")] <- c("FAH", "FAFH")                         # short names, as in Figure 2
+sections <- c("After 2001 recession (pp)", "After Great Recession (pp)", "After COVID-19 (pp)", "Change with year (pp per 10 years)")
+
+# one row per section and series; res tests 3 to 6 are the same four groups of terms as `change`
+change_rows <- bind_rows(lapply(1:4, \(g) bind_rows(lapply(names(series8), \(s) { r <- res[[s]]; k <- change[[g]]
+  scale <- if (g == 4) 1000 else 100                                  # log points to pp; month x time: per 10 years
+  est <- scale * drop(A %*% r$coef[k]); se <- scale * sqrt(diag(A %*% r$vcov[k, k] %*% t(A)))
+  txt <- sub("^[+-]0\\.0$", "0.0", sprintf("%+.1f", est))
+  bind_cols(section = sections[g], Series = series8[[s]],
+            as_tibble(as.list(setNames(paste0(txt, ifelse(abs(est / se) > 1.96, "*", "")), month.abb))), p = pval(r$tests$p[2 + g])) }))))
+
+notes3 <- c(
+  a = "Tests all 12 months together. Below 0.05 means the seasonal pattern changed.",
+  b = "Change in each month after the event, compared with before it, in percentage points (pp). Example: for FAH, February moved up by 3.1 points relative to the average month after the 2001 recession.",
+  c = "The COVID-19 months (January 2020 to May 2023) are not in the model. After COVID-19 means June 2023 to December 2025.",
+  d = "Slow, steady change over time, on top of the changes at the three events, in pp per 10 years. Read it together with the event changes: when the signs are opposite, they partly cancel out.",
+  "*" = "Bold: the change in that month is statistically significant (95% CI does not include 0).")
+marks3 <- c("b", "b", "b,c", "d")                                     # superscripts of the four section headings
+
+grouped3 <- as_grouped_data(change_rows, groups = "section")
+table3 <- as_flextable(grouped3, hide_grouplabel = TRUE) |>
+  align(align = "center", part = "all") |> align(j = 1, align = "left", part = "all") |>
+  bold(i = ~ !is.na(section)) |>                                      # section headings in bold
+  bold(i = ~ Series %in% series8[c("fah", "fafh")], j = 1) |>         # totals in bold
+  compose(part = "header", j = "p", value = as_paragraph("p", as_sup("a"))) |>
+  as_notes(notes3) |> as_manuscript() |>
+  padding(padding.left = 1, padding.right = 1, part = "all") |>
+  padding(i = ~ Series %in% series8[c("fah", "fafh")], j = 1, padding.left = 6) |>
+  padding(i = ~ Series %in% series8[!names(series8) %in% c("fah", "fafh")], j = 1, padding.left = 14)
+for (g in 1:4) table3 <- compose(table3, i = which(grouped3$section == sections[g]), j = 1, value = as_paragraph(as_b(sections[g]), as_sup(marks3[g])))
+table3 <- padding(table3, i = which(grouped3$section %in% sections), padding.top = 5)      # a little space above each section
+for (j in month.abb) table3 <- bold(table3, i = which(grepl("*", grouped3[[j]], fixed = TRUE)), j = j)
+table3 <- width(table3, width = c(1.82, rep(0.355, 12), 0.42)) |> height_all(height = 0.17, part = "all")     # 6.5 inches: fits a portrait letter page with 1 inch margins
+
+table3
+portrait <- officer::prop_section(page_size = officer::page_size(width = 8.5, height = 11),
+                                  page_margins = officer::page_mar(top = 1, bottom = 1, left = 1, right = 1, gutter = 0))
+save_as_docx(table3, path = "output/main/table3_change_of_seasonality.docx", pr_section = portrait)
+```
+
+# Weekday and Easter effects: FAH, FAFH, and FAFH relative to FAH (heatmap, not in the manuscript)
+
+Each cell: % change for one more of that weekday in place of a Sunday, or % change in the month with Easter, with the 95% CI below. Blue = lower spending, orange = higher spending. Saved as a PDF.
+
+```{r weekday-easter, fig.width = 11, fig.height = 2.8}
+library(ggplot2)
+txt <- 10 / .pt; txt_big <- 11 / .pt                                  # the same two text sizes as in Figures 1 and 2 (05-plotting.Rmd)
+main <- c(fah = "FAH", fafh = "FAFH", ratio = "FAFH relative to FAH")
+days <- c("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Easter month")
+cal  <- bind_rows(lapply(names(main), \(s) tibble(series = s, day = 1:7, est = res[[s]]$calendar$pct, se = res[[s]]$calendar$se))) |>
+  mutate(row = 4 - match(series, names(main)))                        # row 3 = top (FAH)
+lim <- max(abs(cal$est))
+
+table5 <- ggplot(cal, aes(day, row)) +
+  geom_tile(aes(fill = est)) +
+  geom_text(aes(label = sprintf("%.2f\n(%.2f, %.2f)", est, est - 1.96 * se, est + 1.96 * se)), size = txt, lineheight = 0.95) +
+  geom_text(aes(x = -1.4, label = main[series]), data = distinct(cal, series, row), hjust = 0, size = txt_big) +
+  annotate("text", x = -1.4, y = 4, label = "Series", hjust = 0, size = txt_big) +
+  annotate("text", x = 1:7, y = 4, label = days, size = txt_big) +
+  annotate("segment", x = -1.5, xend = 7.5, y = c(0.5, 3.5, 4.5), yend = c(0.5, 3.5, 4.5), linewidth = c(0.8, 0.5, 0.8)) +
+  scale_fill_gradient2(low = "#2a78d6", mid = "white", high = "#eb6834", midpoint = 0, limits = c(-lim, lim)) +
+  scale_x_continuous(limits = c(-1.5, 7.5), expand = c(0, 0)) + scale_y_continuous(limits = c(0.4, 4.6), expand = c(0, 0)) +
+  theme_void() + theme(legend.position = "none")
+
+table5
+ggsave("output/main/table5_weekday_and_easter_effects.pdf", table5, width = 11, height = 2.8, device = cairo_pdf)
+```
