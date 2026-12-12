@@ -8,3 +8,8 @@ data/
 output/
 *.docx
 .DS_Store
+
+# kept local, not on GitHub
+04-pattern-check.Rmd
+06-tables.Rmd
+07-supplementary-package.Rmd
